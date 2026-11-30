@@ -6,6 +6,7 @@ let connectionPending=null;
 const embedded=window.self!==window.top;
 $('#login-open').hidden=!embedded;
 const connectedHint='수집 버튼을 누르면 PC가 최대 10초 안에 요청을 확인합니다. 자동 수집 주기는 없으며 조사 중에는 완료 후 다시 요청할 수 있습니다.';
+const missingPreferredModelHint=`현재 PC의 Codex가 ${PREFERRED_MODEL.display_name}을 모델 목록에 반환하지 않았습니다. PC에서 JADEN_CODEX_BIN이 가리키는 Codex 버전을 확인하고, 뉴스 실행 프로그램을 다시 시작한 뒤 연결을 확인하세요.`;
 const modelPreferenceKey='jaden-model-preference';
 const offlineHint='저장된 기사는 볼 수 있습니다. PC에서 start-news.ps1을 실행하세요. 연결은 자동으로 다시 확인합니다.';
 const say=t=>$('#status').textContent=t;
@@ -57,7 +58,7 @@ async function readConnection(){
     const {models}=bridge;
     select.replaceChildren();
     if(bridge.connected&&!preferredModelAvailable(models)){
-      const unavailable=new Option(`${PREFERRED_MODEL.display_name} (PC에서 아직 미제공)`,'');
+      const unavailable=new Option(`${PREFERRED_MODEL.display_name} (현재 PC 모델 목록에 없음)`,'');
       unavailable.disabled=true;
       select.add(unavailable);
     }
@@ -83,7 +84,13 @@ $('#check-connection').onclick=()=>connection();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!readOnly)connection();});
 setInterval(()=>{if(!document.hidden&&!readOnly)connection();},60000);
 function setBusy(v){busy=v;document.querySelectorAll('.collect,#connect,#disconnect,#model').forEach(b=>b.disabled=v);$('#progress').hidden=!v;}
-function applyRole(){['likes','collect','history','user-management','check-connection'].forEach(id=>$('#'+id).hidden=readOnly);$('#gmail-connect').hidden=currentRole!=='owner';document.querySelectorAll('.nw-votes').forEach(el=>el.hidden=readOnly);if(readOnly){$('#model').hidden=true;$('#connection-label').textContent='조회 전용 계정';$('#connection-hint').textContent='관리자가 수집한 뉴스와 추천 순위를 볼 수 있습니다. 저장된 뉴스와 최신 평가가 반영된 점수·순위가 표시됩니다.';}if(!readOnly&&bridge){$('#model').hidden=!bridge.connected&&!bridge.models.length;$('#connection-label').textContent=bridge.connected?`PC 앱 연결됨 · ${bridge.planType||'내 계정'}`:'PC 실행 프로그램이 오프라인입니다.';$('#connection-hint').textContent=bridge.connected?connectedHint:offlineHint;}else if(!readOnly&&$('#connection-label').textContent==='조회 전용 계정'){$('#connection-label').textContent='PC 연결 확인 중';}}
+function applyRole(){['likes','collect','history','user-management','check-connection'].forEach(id=>$('#'+id).hidden=readOnly);$('#gmail-connect').hidden=currentRole!=='owner';document.querySelectorAll('.nw-votes').forEach(el=>el.hidden=readOnly);if(readOnly){$('#model').hidden=true;$('#connection-label').textContent='조회 전용 계정';$('#connection-hint').textContent='관리자가 수집한 뉴스와 추천 순위를 볼 수 있습니다. 저장된 뉴스와 최신 평가가 반영된 점수·순위가 표시됩니다.';}if(!readOnly&&bridge){
+  $('#model').hidden=!bridge.connected&&!bridge.models.length;
+  $('#connection-label').textContent=bridge.connected?`PC 앱 연결됨 · ${bridge.planType||'내 계정'}`:'PC 실행 프로그램이 오프라인입니다.';
+  $('#connection-hint').textContent=bridge.connected
+    ? connectedHint+(preferredModelAvailable(bridge.models)?'':` ${missingPreferredModelHint}`)
+    : offlineHint;
+}else if(!readOnly&&$('#connection-label').textContent==='조회 전용 계정'){$('#connection-label').textContent='PC 연결 확인 중';}}
 async function collect(){if(readOnly){try{await load();say('저장된 최신 뉴스 목록을 불러왔습니다.');}catch(e){say(e.message);}return;}if(busy)return;setBusy(true);say('');try{const s=await connection();if(!s?.connected)throw new Error('PC에서 뉴스 실행 프로그램을 켜주세요.');const model=$('#model').value||s.models[0]?.slug;if(!model)throw new Error('사용 가능한 모델이 없습니다.');$('#progress-text').textContent='수집 요청 중… PC가 최대 10초 안에 요청을 확인합니다.';const job=await api('/api/collect',{model});for(;;){await new Promise(r=>setTimeout(r,10000));const j=await api('/api/jobs/'+job.id);$('#progress-text').textContent=j.message||'PC 앱이 기사를 조사하고 있습니다…';if(j.status==='failed')throw new Error(j.error||'조사 실패');if(j.status==='completed')break;}await load();say('새 기사 조사와 순위 갱신을 완료했습니다.');}catch(e){say(e.message+' 이전 결과는 유지됩니다.');}finally{setBusy(false);}}
 $('#collect').onclick=collect;
 $('#likes').onclick=()=>{$('#dialog-title').textContent='좋아하는 기사 등록';$('#likes-form').hidden=false;$('#likes-message').textContent='';feedbackLimit=50;paintFeedback();$('#dialog').showModal();};$('#history').onclick=()=>{$('#dialog-title').textContent='평가 저장 현황';$('#likes-form').hidden=true;$('#likes-message').textContent='';feedbackLimit=50;paintFeedback();$('#dialog').showModal();};$('#close').onclick=()=>$('#dialog').close();
