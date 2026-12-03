@@ -61,7 +61,8 @@ export class AppClient extends EventEmitter {
     if(input.model==='source-ranking'&&coverage.some(c=>c.status==='needs-search'))warnings.push('원문 기반 빠른 수집은 RSS와 공개 목록을 조사합니다. 확인이 어려운 출처는 AI 모델을 선택해 웹 검색으로 보완할 수 있습니다.');
     const cache=await readAssessments(),plan=planAssessments(enrich([...targetCandidates,...selected]).filter(a=>articles.has(a.url)),cache,input);
     const sourceBatches=sourceSearchBatches(coverage,input.feedback,input.model,fallbackSources);
-    const aiBatches=[...sourceBatches.slice(0,1),...plan.batches,...sourceBatches.slice(1)];
+    const leadAssessment=plan.batches[0]?.verifiedOnly?plan.batches.slice(0,1):[];
+    const aiBatches=[...leadAssessment,...sourceBatches.slice(0,1),...plan.batches.slice(leadAssessment.length),...sourceBatches.slice(1)];
     for(const a of plan.reused)articles.set(a.url,a);
     if(feedbackUpdates.some(f=>f.contentStatus==='failed'))warnings.push('일부 등록 기사 원문에 접근하지 못했습니다. 주소는 보존하며 24시간 뒤 수집에서 재시도합니다.');
     warnings.push(`AI 평가 ${plan.reused.length}개 재사용 · 후보 평가 ${plan.batches.length}개 묶음 · 누락 매체 웹 조사 ${aiBatches.length-plan.batches.length}개 묶음. 나머지는 원문 기반 기본 순위를 유지합니다.`);
@@ -94,10 +95,10 @@ export class AppClient extends EventEmitter {
   async researchBatch(input,progress=()=>{},deadline=Date.now()+AI_BATCH_MS){
     await this.start();const cwd=fileURLToPath(new URL('../.runtime/app-research/',import.meta.url));await mkdir(cwd,{recursive:true});
     // Disable configured MCP servers for this isolated research thread, without changing user settings.
-    const config={web_search:'live'};const settings=await this.request('config/read',{includeLayers:false});for(const name of Object.keys(settings.config?.mcp_servers||{}))config[`mcp_servers.${name}.enabled`]=false;
+    const config={web_search:input.verifiedOnly?'disabled':'live'};const settings=await this.request('config/read',{includeLayers:false});for(const name of Object.keys(settings.config?.mcp_servers||{}))config[`mcp_servers.${name}.enabled`]=false;
     const {thread}=await this.request('thread/start',{model:input.model,cwd,ephemeral:true,sandbox:'read-only',approvalPolicy:'never',config,
-      baseInstructions:'당신은 웹 검색만 수행하는 뉴스 조사 편집장입니다. 파일 읽기·수정, 명령 실행, MCP, 다른 에이전트 호출을 하지 않습니다.',
-      developerInstructions:researchInstructions()+` 이번 묶음은 최대 ${Math.min(40,Math.max(1,Number(input.maxArticles)||40))}개 기사를 조사합니다. candidates가 있으면 모든 후보를 확인하십시오. coverage에 지정된 출처가 있으면 각 출처에서 최근 기사를 조사하십시오. targets가 있으면 사용자가 제시한 각 기사 주제를 개별 검색하고 원문을 확인하십시오. 찾지 못한 주제는 warnings에 남기십시오. 참고 검색 주제는 검증된 사실이 아니므로 그대로 기사로 만들지 마십시오. 지정 매체는 우선순위이며 필요하면 다른 신뢰할 만한 언론도 조사할 수 있습니다. 신제품·신기술 발표, M&A 발표, AI 생산성 및 ROI를 중점 검색하십시오. coverage만 있는 묶음에서는 domain 또는 domains의 각 도메인을 site: 검색으로 실제 웹 조사하고 원문과 발행일이 검증된 AI 기사만 반환하십시오. needed가 있는 출처는 lookbackHours 내의 공식 원문을 우선 확인하십시오. 컨설팅사의 needed는 업계 전체의 부족분입니다. 컨설팅사는 구체적 AI 연구·도입·산업 분석을, Meta AI는 Muse 및 AI 에이전트의 기능과 모델 변화를 우선하십시오. 미발견·유료벽·접근 실패는 매체명과 이유를 warnings에 남기십시오.`+' verifiedUrls의 원문은 PC가 실제 HTTP 접근과 발행일을 확인했으므로 제공한 content를 읽고 평가하십시오. 이 원문을 반복 검색·openPage 하지 마십시오. verifiedUrls에 없는 선택 원문·관련 URL은 실제 https URL로 openPage 웹 도구를 호출해서 확인하십시오. 검색 결과 ID 대신 실제 원문 URL로 여십시오. 전문 접근을 못 하면 공개 근거만 사용하고 warnings에 명시하십시오.'});
+      baseInstructions:'당신은 뉴스 조사 편집장입니다. 파일 읽기·수정, 명령 실행, MCP, 다른 에이전트 호출을 하지 않습니다.',
+      developerInstructions:researchInstructions({verifiedOnly:input.verifiedOnly})+(input.verifiedOnly?'':` 이번 묶음은 최대 ${Math.min(40,Math.max(1,Number(input.maxArticles)||40))}개 기사를 조사합니다. candidates가 있으면 모든 후보를 확인하십시오. coverage에 지정된 출처가 있으면 각 출처에서 최근 기사를 조사하십시오. targets가 있으면 사용자가 제시한 각 기사 주제를 개별 검색하고 원문을 확인하십시오. 찾지 못한 주제는 warnings에 남기십시오. 참고 검색 주제는 검증된 사실이 아니므로 그대로 기사로 만들지 마십시오. 지정 매체는 우선순위이며 필요하면 다른 신뢰할 만한 언론도 조사할 수 있습니다. 신제품·신기술 발표, M&A 발표, AI 생산성 및 ROI를 중점 검색하십시오. coverage만 있는 묶음에서는 domain 또는 domains의 각 도메인을 site: 검색으로 실제 웹 조사하고 원문과 발행일이 검증된 AI 기사만 반환하십시오. needed가 있는 출처는 lookbackHours 내의 공식 원문을 우선 확인하십시오. 컨설팅사의 needed는 업계 전체의 부족분입니다. 컨설팅사는 구체적 AI 연구·도입·산업 분석을, Meta AI는 Muse 및 AI 에이전트의 기능과 모델 변화를 우선하십시오. 미발견·유료벽·접근 실패는 매체명과 이유를 warnings에 남기십시오.`+' verifiedUrls의 원문은 PC가 실제 HTTP 접근과 발행일을 확인했으므로 제공한 content를 읽고 평가하십시오. 이 원문을 반복 검색·openPage 하지 마십시오. verifiedUrls에 없는 선택 원문·관련 URL은 실제 https URL로 openPage 웹 도구를 호출해서 확인하십시오. 검색 결과 ID 대신 실제 원문 URL로 여십시오. 전문 접근을 못 하면 공개 근거만 사용하고 warnings에 명시하십시오.')});
     const items=new Map(),consulted=new Set(input.verifiedUrls||[]);let search=false;
     let settle;const done=new Promise((resolve,reject)=>{settle={resolve,reject};});
     const onItem=p=>{if(p.threadId!==thread.id)return;const item=p.item;items.set(item.id,item);if(item.type==='webSearch'){search=true;progress('앱에서 웹 검색과 원문 확인을 진행하고 있습니다…');if(item.action?.url){try{consulted.add(canonical(item.action.url));}catch{}}}};

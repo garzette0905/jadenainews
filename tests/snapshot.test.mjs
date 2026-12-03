@@ -56,7 +56,9 @@ test('completed assessments are reused but changed originals, votes, models and 
 test('AI budget is bounded to forty newest candidates and basic collection has no AI turns',()=>{
   const rows=Array.from({length:83},(_,i)=>({...row,url:`https://example.com/${i}`,publishedAt:new Date(Date.parse(now)-i*3600000).toISOString()}));
   const plan=planAssessments(rows.reverse(),{},{now,model:'test',feedback:[]});
-  assert.equal(plan.batches.length,2);assert.equal(plan.batches.flatMap(b=>b.candidates).length,40);assert.equal(plan.batches[0].candidates[0].url,'https://example.com/0');
+  assert.equal(plan.batches.length,5);assert.ok(plan.batches.every(b=>b.candidates.length<=8));assert.equal(plan.batches.flatMap(b=>b.candidates).length,40);assert.equal(plan.batches[0].candidates[0].url,'https://example.com/0');
+  const mixed=planAssessments([{...rows[0],reference:true,verification:undefined},rows[1]],{},{now,model:'test',feedback:[]});
+  assert.equal(mixed.batches[0].verifiedOnly,true);assert.deepEqual(mixed.batches[0].verifiedUrls,[rows[1].url]);assert.deepEqual(mixed.batches[1].targets.map(row=>row.url),[rows[0].url]);
   assert.equal(planAssessments(rows,{},{now,model:'source-ranking',feedback:[]}).batches.length,0);
 });
 test('expired or future votes are removed from AI input and long summaries are bounded',()=>{

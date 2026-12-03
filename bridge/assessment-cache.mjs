@@ -17,6 +17,19 @@ export function planAssessments(rows,cache,input){
   for(const row of rows){const key=assessmentKey(row,input),entry=cache[key];if(entry&&Date.parse(input.now)-entry.at<86400000)reused.push(entry.article);else pending.push(row);}
   // Preserve the whole basic pool while limiting AI to the newest 40 pending articles per request.
   pending.sort((a,b)=>Date.parse(b.publishedAt)-Date.parse(a.publishedAt));
-  const batches=[];if(input.model!=='source-ranking')for(let i=0;i<Math.min(40,pending.length);i+=20){const candidates=pending.slice(i,i+20);batches.push({candidates,coverage:[],targets:candidates.filter(a=>a.reference&&a.verification!=='http-original'),verifiedUrls:candidates.filter(a=>a.verification==='http-original').map(a=>a.url)});}
+  const batches=[];
+  if(input.model!=='source-ranking'){
+    const candidates=pending.slice(0,40);
+    const verified=candidates.filter(row=>row.verification==='http-original');
+    const unverified=candidates.filter(row=>row.verification!=='http-original');
+    for(let i=0;i<verified.length;i+=8){
+      const rows=verified.slice(i,i+8);
+      batches.push({candidates:rows,coverage:[],targets:[],verifiedUrls:rows.map(row=>row.url),verifiedOnly:true});
+    }
+    for(let i=0;i<unverified.length;i+=8){
+      const rows=unverified.slice(i,i+8);
+      batches.push({candidates:rows,coverage:[],targets:rows.filter(row=>row.reference),verifiedUrls:[]});
+    }
+  }
   return {reused,pending,batches};
 }
