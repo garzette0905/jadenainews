@@ -12,6 +12,24 @@ test('PC service endpoints require separate agent authentication',async()=>{cons
 test('mobile request flows through claim and completion and saves only its own data',async()=>{const e=env();await heartbeat(e);const queued=await call(e,user('/api/collect',{model:'app-model'}));assert.equal(queued.status,202);const duplicate=await call(e,user('/api/collect',{model:'app-model'}));assert.equal(duplicate.data.id,queued.data.id);const stolen=await call(e,user('/api/jobs/'+queued.data.id,null,'other-account'));assert.equal(stolen.status,404);const claim=await call(e,agent('claim'));assert.equal(claim.data.job.id,queued.data.id);assert.equal((await call(e,agent('claim'))).data.job,null);const body={id:claim.data.job.id,lease:claim.data.job.lease,result:result()};assert.equal((await call(e,agent('complete',body))).data.status,'completed');assert.equal((await call(e,agent('complete',body))).data.status,'completed');const state=(await call(e,user('/api/state'))).data;assert.equal(state.articles.length,1);assert.equal(state.revision,1);assert.equal(state.feedback.length,0);assert.equal((await call(e,user('/api/state',null,'other-account'))).data.articles.length,0);});
 test('votes during collection are saved for the next request without wasting completed work',async()=>{const e=env();await heartbeat(e);await call(e,user('/api/collect',{model:'app-model'}));const {data:{job}}=await call(e,agent('claim'));await call(e,user('/api/feedback',{url:'https://example.com/liked',vote:1}));const finished=await call(e,agent('complete',{id:job.id,lease:job.lease,result:result()}));assert.equal(finished.data.status,'completed');const state=(await call(e,user('/api/state'))).data;assert.equal(state.articles.length,1);assert.equal(state.feedback.length,1);assert.deepEqual(state.appliedFeedback,[]);assert.equal(state.ranked.length,1);assert.equal((await call(e,agent('claim'))).data.job,null);await call(e,user('/api/collect',{model:'app-model'}));assert.equal((await call(e,agent('claim'))).data.job.input.feedback.length,1);});
 test('offline PC cannot accept a collection request',async()=>{const e=env();assert.equal((await call(e,user('/api/collect',{model:'app-model'}))).status,503);});
+test('simultaneous collection requests resume one active job and temporary storage failures can be retried',async()=>{
+ const e=env();await heartbeat(e);
+ const [first,second]=await Promise.all([call(e,user('/api/collect',{model:'app-model'})),call(e,user('/api/collect',{model:'app-model'}))]);
+ assert.equal(first.status,202);assert.equal(second.status,202);assert.equal(first.data.id,second.data.id);
+ assert.equal((await call(e,user('/api/jobs/active'))).data.job.id,first.data.id);
+ assert.equal((await call(e,user('/api/jobs/active',null,'other-account'))).data.job,null);
+ const {data:{job}}=await call(e,agent('claim'));
+ const put=e.BUCKET.put;
+ let failOnce=true;
+ e.BUCKET.put=async(key,...args)=>{if(failOnce&&key.startsWith('news/')){failOnce=false;throw new Error('temporary storage failure');}return put(key,...args);};
+ const completion={id:job.id,lease:job.lease,result:result()};
+ assert.equal((await call(e,agent('complete',completion))).status,503);
+ assert.equal((await call(e,user('/api/jobs/active'))).data.job.status,'running');
+ assert.equal((await call(e,agent('complete',completion))).data.status,'completed');
+ assert.equal((await call(e,user('/api/jobs/active'))).data.job,null);
+ assert.equal((await call(e,agent('claim'))).data.job,null);
+ assert.equal((await call(e,user('/api/state'))).data.revision,1);
+});
 test('claimed jobs send a bounded preference sample; verified saved-article content persists across reloads',async()=>{
  const e=env();await heartbeat(e);
  for(let i=0;i<100;i+=10)await call(e,user('/api/likes',{urls:Array.from({length:10},(_,j)=>`https://publisher.example/article${i+j}`)}));

@@ -35,3 +35,24 @@ test('another local job blocks claims but does not suppress the known PC heartbe
   const service=await startCloudAgent({status:async()=>connected},{available:()=>available,loadConfig:async()=>config,now:()=>at,fetcher:async(url)=>{calls.push(new URL(url).pathname);return Response.json({job:null});},interval:()=>({unref(){}}),clear:()=>{}});
   await settle();available=false;at+=60000;await service.tick();assert.equal(calls.filter(p=>p.endsWith('/heartbeat')).length,2);assert.equal(calls.filter(p=>p.endsWith('/claim')).length,1);service.stop();
 });
+test('a timed-out result upload retries the same result without re-running research',async()=>{
+  let at=1000000,researches=0,claims=0;const uploads=[],progress=[];
+  const service=await startCloudAgent({status:async()=>connected,research:async()=>{researches++;return {research:{articles:[]}};}},{
+    loadConfig:async()=>config,now:()=>at,interval:()=>({unref(){}}),clear:()=>{},fetcher:async(url,options)=>{
+      switch(new URL(url).pathname){
+        case '/api/agent/claim':return Response.json({job:++claims===1?{id:'job',lease:'lease',input:{model:'test'}}:null});
+        case '/api/agent/complete':
+          uploads.push(options.body);
+          if(uploads.length===1)throw new DOMException('signal timed out','TimeoutError');
+          break;
+        case '/api/agent/progress':progress.push(JSON.parse(options.body));
+      }
+      return Response.json({ok:true});
+    }
+  });
+  await settle();at+=20000;await service.tick();
+  assert.equal(service.isBusy(),true);assert.equal(progress[0].lease,'lease');
+  at+=10000;await service.tick();
+  assert.equal(service.isBusy(),false);assert.equal(researches,1);assert.equal(uploads.length,2);assert.equal(uploads[0],uploads[1]);
+  service.stop();
+});

@@ -8,6 +8,7 @@ import {referenceTargets} from './reference-targets.mjs';
 import {runBatches} from './batches.mjs';
 import {fetchEvidence,referenceCandidate,readPreferenceArticles,readEvidenceCache,writeEvidenceCache,verifyPrioritySearchResults} from './evidence.mjs';
 import {compactFeedback,assessmentKey,readAssessments,writeAssessments,planAssessments} from './assessment-cache.mjs';
+const AI_PHASE_MS=10*60000,AI_BATCH_MS=4*60000;
 
 export class AppClient extends EventEmitter {
   constructor(){super();this.nextId=1;this.pending=new Map();this.process=null;this.ready=null;}
@@ -59,14 +60,16 @@ export class AppClient extends EventEmitter {
     });
     if(input.model==='source-ranking'&&coverage.some(c=>c.status==='needs-search'))warnings.push('원문 기반 빠른 수집은 RSS와 공개 목록을 조사합니다. 확인이 어려운 출처는 AI 모델을 선택해 웹 검색으로 보완할 수 있습니다.');
     const cache=await readAssessments(),plan=planAssessments(enrich([...targetCandidates,...selected]).filter(a=>articles.has(a.url)),cache,input);
-    const aiBatches=[...sourceSearchBatches(coverage,input.feedback,input.model,fallbackSources),...plan.batches];
+    const sourceBatches=sourceSearchBatches(coverage,input.feedback,input.model,fallbackSources);
+    const aiBatches=[...sourceBatches.slice(0,1),...plan.batches,...sourceBatches.slice(1)];
     for(const a of plan.reused)articles.set(a.url,a);
     if(feedbackUpdates.some(f=>f.contentStatus==='failed'))warnings.push('일부 등록 기사 원문에 접근하지 못했습니다. 주소는 보존하며 24시간 뒤 수집에서 재시도합니다.');
     warnings.push(`AI 평가 ${plan.reused.length}개 재사용 · 후보 평가 ${plan.batches.length}개 묶음 · 누락 매체 웹 조사 ${aiBatches.length-plan.batches.length}개 묶음. 나머지는 원문 기반 기본 순위를 유지합니다.`);
+    const aiDeadline=Date.now()+AI_PHASE_MS;let deferred=0;
     await runBatches(aiBatches,async(batch,i,completed)=>{
-      if(quotaError){for(const c of batch.coverage){const original=coverage.find(row=>row.publisher===c.publisher);if(original)original.status='needs-search';}return;}
+      if(quotaError||Date.now()+30000>=aiDeadline){deferred++;for(const c of batch.coverage){const original=coverage.find(row=>row.publisher===c.publisher);if(original)original.status='needs-search';}return;}
       progress(`${completed()}/${aiBatches.length} 완료 · 조사 ${i+1} · 검증 기사 ${articles.size}개`);
-      try{const result=await this.researchBatch({...input,previous:[],feedback:compactFeedback(input.feedback||[],Date.parse(input.now)),...batch,maxArticles:Math.min(20,limit)},message=>progress(`${completed()}/${aiBatches.length} 완료 · 조사 ${i+1} · 검증 ${articles.size}개 · ${message}`));
+      try{const result=await this.researchBatch({...input,previous:[],feedback:compactFeedback(input.feedback||[],Date.parse(input.now)),...batch,maxArticles:Math.min(20,limit)},message=>progress(`${completed()}/${aiBatches.length} 완료 · 조사 ${i+1} · 검증 ${articles.size}개 · ${message}`),Math.min(aiDeadline,Date.now()+AI_BATCH_MS));
         searched ||= result.searchExecuted;sourceAccessed ||= result.sourceAccessExecuted;for(const url of result.consulted)consulted.add(url);
         for(const a of result.research.articles){const prior=articles.get(a.url),article={...a,reference:!!prior?.reference};if(prior?.assessment==='ai'&&article.assessment==='basic')continue;articles.set(a.url,article);const row=batch.candidates.find(c=>c.url===a.url);if(row&&article.assessment==='ai')cache[assessmentKey(row,input)]={at:Date.parse(input.now),article};}
         for(const candidate of batch.candidates)if(!result.research.articles.some(a=>a.url===candidate.url))warnings.push(`${candidate.publisher}: ${candidate.title} — AI 평가를 완료하지 못해 확인된 기본 순위를 유지했습니다.`);
@@ -77,9 +80,10 @@ export class AppClient extends EventEmitter {
           if(original)original.status=result.searchExecuted&&checked?'searched':original.count?'discovered':'needs-search';
           if(!checked)warnings.push(`${c.publisher}: 해당 매체 원문 확인 기록이 없어 웹 조사 필요 상태를 유지합니다.`);
         }
-      }catch(e){if(/usage limit|rate.?limit|사용량 한도/i.test(e.message))quotaError=e.message;warnings.push(`조사 묶음 ${i+1} 실패: ${e.message}`);for(const c of batch.coverage){const original=coverage.find(row=>row.publisher===c.publisher);if(original)original.status='failed';}}
+      }catch(e){if(/usage limit|rate.?limit|사용량 한도/i.test(e.message))quotaError=e.message;warnings.unshift(`AI 조사 묶음 ${i+1} 미완료: ${e.message}`);for(const c of batch.coverage){const original=coverage.find(row=>row.publisher===c.publisher);if(original)original.status='failed';}}
       checkpoint=checkpoint.then(()=>writeFile(new URL('../.runtime/collection-progress.json',import.meta.url),JSON.stringify({requestedAt:input.now,totalBatches:aiBatches.length,coverage,articles:[...articles.values()],consulted:[...consulted],warnings},null,2))).catch(()=>{});
     },1);
+    if(deferred)warnings.unshift(`${quotaError?'AI 사용량 한도':'AI 조사 시간 한도'}로 ${deferred}개 묶음을 보류했습니다. 확인된 원문과 완료된 AI 평가로 순위를 갱신했습니다.`);
     await checkpoint;
     await writeAssessments(cache,Date.parse(input.now));
     if(!articles.size)throw new Error('새 원문 검증에 성공한 기사가 없습니다. 이전 결과를 유지합니다.');
@@ -87,7 +91,7 @@ export class AppClient extends EventEmitter {
     const result={feedbackUpdates,research:{articles:stored,warnings:warnings.slice(0,250),profile:[...new Set(profiles)].join('\n').slice(0,1500)||'원문과 발행일, 기사 성격, 기본 취향 유사도로 순위를 계산했습니다. 기본 평가·원문 미확인 표시는 AI 의미 평가가 완료되지 않은 기사입니다.'},coverage,consulted:[...consulted],searchExecuted:searched,sourceAccessExecuted:sourceAccessed,model:input.model,mode:'app'};
     await writeFile(new URL('../.runtime/collection-result.json',import.meta.url),JSON.stringify(result,null,2));return result;
   }
-  async researchBatch(input,progress=()=>{}){
+  async researchBatch(input,progress=()=>{},deadline=Date.now()+AI_BATCH_MS){
     await this.start();const cwd=fileURLToPath(new URL('../.runtime/app-research/',import.meta.url));await mkdir(cwd,{recursive:true});
     // Disable configured MCP servers for this isolated research thread, without changing user settings.
     const config={web_search:'live'};const settings=await this.request('config/read',{includeLayers:false});for(const name of Object.keys(settings.config?.mcp_servers||{}))config[`mcp_servers.${name}.enabled`]=false;
@@ -99,7 +103,12 @@ export class AppClient extends EventEmitter {
     const onItem=p=>{if(p.threadId!==thread.id)return;const item=p.item;items.set(item.id,item);if(item.type==='webSearch'){search=true;progress('앱에서 웹 검색과 원문 확인을 진행하고 있습니다…');if(item.action?.url){try{consulted.add(canonical(item.action.url));}catch{}}}};
     const onDone=p=>{if(p.threadId===thread.id)settle.resolve(p.turn);};
     const onDisconnect=e=>settle.reject(e);this.on('item/completed',onItem);this.on('turn/completed',onDone);this.on('disconnected',onDisconnect);
-    let timer;try{const {turn}=await this.request('turn/start',{threadId:thread.id,input:[{type:'text',text:JSON.stringify(researchInput(input))}]});timer=setTimeout(()=>{this.request('turn/interrupt',{threadId:thread.id,turnId:turn.id}).catch(()=>{});settle.reject(new Error('뉴스 조사 시간이 초과되었습니다. 기존 결과를 유지합니다.'));},12*60000);
+    done.catch(()=>{});
+    let timer;try{
+      const remaining=deadline-Date.now();
+      if(remaining<=0)throw new Error('AI 조사 시간이 초과되었습니다.');
+      const {turn}=await this.request('turn/start',{threadId:thread.id,input:[{type:'text',text:JSON.stringify(researchInput(input))}]},Math.min(30000,remaining));
+      timer=setTimeout(()=>{this.request('turn/interrupt',{threadId:thread.id,turnId:turn.id}).catch(()=>{});settle.reject(new Error('AI 조사 시간이 초과되었습니다.'));},Math.max(0,deadline-Date.now()));
       const final=await done;if(final.status!=='completed')throw new Error(final.error?.message||'앱의 뉴스 조사가 완료되지 않았습니다.');if(!search&&!input.verifiedUrls?.length)throw new Error('실제 웹 검색 또는 원문 확인이 수행되지 않았습니다.');
       const messages=[...items.values()].filter(i=>i.type==='agentMessage');const last=messages.filter(i=>i.phase==='final_answer').at(-1)||messages.at(-1);if(!last?.text)throw new Error('기사 결과가 없습니다.');let parsed;try{parsed=JSON.parse(last.text.trim().replace(/^```(?:json)?\s*/,'').replace(/\s*```$/,''));}catch{throw new Error('AI 기사 결과 형식이 올바르지 않습니다.');}
       this.lastResearch={parsed,consulted:[...consulted],actions:[...items.values()].filter(i=>i.type==='webSearch').map(i=>i.action)};

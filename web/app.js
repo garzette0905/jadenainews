@@ -1,8 +1,10 @@
 import {copyText} from '/clipboard.mjs';
+import {collectionConnectionError,readCollectionWithRetry} from '/collection.mjs';
 import {SOURCES,savedRanking,recommendationSections,canonical,TYPE_LABELS,selectionTypes,scoreExplanation,SCORE_WEIGHTS,TYPE_POINTS,HALF_LIFE,PREFERRED_MODEL} from '/news.mjs';
 const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let state={articles:[],feedback:[],revision:0},filter='all',busy=false,bridge=null,readOnly=true;
 let connectionPending=null;
+let collectionMonitor=null;
 const embedded=window.self!==window.top;
 $('#login-open').hidden=!embedded;
 const connectedHint='수집 버튼을 누르면 PC가 최대 10초 안에 요청을 확인합니다. 자동 수집 주기는 없으며 조사 중에는 완료 후 다시 요청할 수 있습니다.';
@@ -10,7 +12,17 @@ const missingPreferredModelHint=`현재 PC의 Codex가 ${PREFERRED_MODEL.display
 const modelPreferenceKey='jaden-model-preference';
 const offlineHint='저장된 기사는 볼 수 있습니다. PC에서 start-news.ps1을 실행하세요. 연결은 자동으로 다시 확인합니다.';
 const say=t=>$('#status').textContent=t;
-async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined,cache:'no-store',signal:AbortSignal.timeout(20000)});const d=await r.json();if(!r.ok){if(r.status===401&&!['/api/login','/api/logout'].includes(path))showLogin();throw new Error(d.error||'요청을 처리하지 못했습니다.');}return d;}
+async function api(path,body,stop){
+  const timeout=AbortSignal.timeout(20000);
+  const signal=stop?AbortSignal.any([timeout,stop]):timeout;
+  const r=await fetch(path,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined,cache:'no-store',signal});
+  if(!r.ok){
+    const d=await r.json().catch(()=>null);
+    if(r.status===401&&!['/api/login','/api/logout'].includes(path)&&!stop?.aborted)showLogin();
+    throw Object.assign(new Error(d?.error||'요청을 처리하지 못했습니다.'),{status:r.status});
+  }
+  return r.json();
+}
 const labels={news:'뉴스',official:'공식 발표',report:'리포트',launch:'신제품',free:'무료 사용·토큰',leader:'리더 발언',deal:'투자·거래',policy:'정책',security:'보안',research:'연구',business:'경영',other:'기타'};
 const time=s=>new Date(s).toLocaleString('ko-KR',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
 // Retain open articles when feedback or filters repaint the ranked list.
@@ -46,7 +58,7 @@ paintFeedback();applyRole();}
 let feedbackLimit=50;
 function paintFeedback(){const recent=[...state.feedback].sort((a,b)=>Date.parse(b.updatedAt)-Date.parse(a.updatedAt));$('#feedback-list').innerHTML=`<h3>평가 저장 현황 · ${state.feedback.length}개</h3><p class="nw-hint">목록 조회는 AI를 호출하지 않습니다. 최근 평가 일부만 다음 수집에 반영하며 기록은 삭제할 때까지 보관합니다.</p>${recent.slice(0,feedbackLimit).map(f=>`<div class="feedback-row"><span>${f.vote===1?'👍':'👎'}</span><div class="feedback-content"><a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer">${esc(f.title||f.url)}</a><small>${esc(f.publisher||new URL(f.url).hostname)} · ${f.title&&f.summary?'내용 저장됨':f.contentStatus==='failed'?'원문 접근 실패 · 다음 수집에서 재시도':'주소 저장됨 · 다음 수집에서 내용 확인'}${Date.now()-Date.parse(f.updatedAt)>60*86400000?' · 취향 반영 기간 만료':''}</small>${f.summary?`<p>${esc(f.summary.slice(0,180))}</p>`:''}</div><button data-remove="${esc(f.url)}" aria-label="평가 삭제">×</button></div>`).join('')||'<p class="nw-hint">기사에 평가를 남기거나 좋아하는 기사 주소를 등록하세요.</p>'}`;$('#feedback-more').hidden=recent.length<=feedbackLimit;}
 $('#feedback-more').onclick=()=>{feedbackLimit+=50;paintFeedback();};
-async function load(){state=await api('/api/state');paint();}
+async function load(signal){const next=await api('/api/state',undefined,signal);signal?.throwIfAborted();state=next;paint();}
 function preferredModelAvailable(models){
   return models.some(m=>m.slug===PREFERRED_MODEL.slug||m.display_name===PREFERRED_MODEL.display_name);
 }
@@ -91,8 +103,55 @@ function applyRole(){['likes','collect','history','user-management','check-conne
     ? connectedHint+(preferredModelAvailable(bridge.models)?'':` ${missingPreferredModelHint}`)
     : offlineHint;
 }else if(!readOnly&&$('#connection-label').textContent==='조회 전용 계정'){$('#connection-label').textContent='PC 연결 확인 중';}}
-async function collect(){if(readOnly){try{await load();say('저장된 최신 뉴스 목록을 불러왔습니다.');}catch(e){say(e.message);}return;}if(busy)return;setBusy(true);say('');try{const s=await connection();if(!s?.connected)throw new Error('PC에서 뉴스 실행 프로그램을 켜주세요.');const model=$('#model').value||s.models[0]?.slug;if(!model)throw new Error('사용 가능한 모델이 없습니다.');$('#progress-text').textContent='수집 요청 중… PC가 최대 10초 안에 요청을 확인합니다.';const job=await api('/api/collect',{model});for(;;){await new Promise(r=>setTimeout(r,10000));const j=await api('/api/jobs/'+job.id);$('#progress-text').textContent=j.message||'PC 앱이 기사를 조사하고 있습니다…';if(j.status==='failed')throw new Error(j.error||'조사 실패');if(j.status==='completed')break;}await load();say('새 기사 조사와 순위 갱신을 완료했습니다.');}catch(e){say(e.message+' 이전 결과는 유지됩니다.');}finally{setBusy(false);}}
-$('#collect').onclick=collect;
+async function trackCollection(submit=false){
+  if(readOnly||busy)return;
+  const monitor=new AbortController(),{signal}=monitor;
+  collectionMonitor=monitor;
+  const progress=message=>{if(!signal.aborted)$('#progress-text').textContent=message;};
+  const retry=(read,message)=>readCollectionWithRetry(read,{signal,onRetry:()=>progress(message)});
+  const readActive=async()=>(await api('/api/jobs/active',undefined,signal)).job;
+  const reconnect='진행 상태 연결이 지연되고 있습니다. 잠시 후 자동으로 다시 확인합니다.';
+  let accepted=false,completed=false;
+  setBusy(true);
+  try{
+    progress(submit?'수집 요청을 보내고 있습니다…':'진행 중인 수집을 확인하고 있습니다…');
+    let job;
+    if(submit){
+      say('');
+      const model=$('#model').value||(await connection())?.models[0]?.slug;
+      if(!model)throw new Error('사용 가능한 모델이 없습니다. PC 연결을 확인하세요.');
+      try{job=await api('/api/collect',{model},signal);}
+      catch(error){
+        if(signal.aborted||!collectionConnectionError(error))throw error;
+        job=await retry(readActive,reconnect);
+        if(!job)throw new Error(error.status===503&&error.message.includes('오프라인')?error.message:'수집 요청의 접수 여부를 확인하지 못했습니다. 잠시 후 다시 시도하세요.');
+      }
+    }else{
+      job=await retry(readActive,reconnect);
+      if(!job)return;
+    }
+    accepted=true;
+    for(;;){
+      progress(job.message||'PC 앱이 기사를 조사하고 있습니다…');
+      if(job.status==='failed'){say(`${job.error||'기사 조사를 완료하지 못했습니다.'} 이전 결과를 표시합니다.`);return;}
+      if(job.status==='completed')break;
+      await new Promise(resolve=>setTimeout(resolve,10000));
+      job=await retry(()=>api('/api/jobs/'+job.id,undefined,signal),reconnect);
+    }
+    completed=true;
+    progress('수집 완료. 저장된 기사와 순위를 불러오고 있습니다…');
+    await retry(()=>load(signal),'수집은 완료됐습니다. 결과 화면을 다시 불러오고 있습니다…');
+    say('새 기사 조사와 순위 갱신을 완료했습니다.');
+  }catch(error){
+    if(signal.aborted)return;
+    if(completed)say('수집은 완료됐습니다. 저장된 결과를 보려면 화면을 새로고침하세요.');
+    else if(accepted)say('수집 진행 상태를 확인하지 못했습니다. 화면을 다시 열면 진행 중인 작업을 확인합니다.');
+    else if(submit)say(collectionConnectionError(error)&&!error.status?'사이트 응답이 지연되고 있습니다. 잠시 후 다시 확인하세요.':error.message);
+  }finally{
+    if(collectionMonitor===monitor){collectionMonitor=null;setBusy(false);}
+  }
+}
+$('#collect').onclick=()=>trackCollection(true);
 $('#likes').onclick=()=>{$('#dialog-title').textContent='좋아하는 기사 등록';$('#likes-form').hidden=false;$('#likes-message').textContent='';feedbackLimit=50;paintFeedback();$('#dialog').showModal();};$('#history').onclick=()=>{$('#dialog-title').textContent='평가 저장 현황';$('#likes-form').hidden=true;$('#likes-message').textContent='';feedbackLimit=50;paintFeedback();$('#dialog').showModal();};$('#close').onclick=()=>$('#dialog').close();
 $('#likes-form').onsubmit=async e=>{e.preventDefault();const b=$('#save-likes');b.disabled=true;b.textContent='저장 중…';$('#likes-message').textContent='';try{const urls=[...new Set($('#urls').value.split(/\s+/).filter(Boolean).map(canonical))];if(!urls.length||urls.length>10)throw new Error('기사 주소를 1~10개 입력하세요.');state=await api('/api/likes',{urls});$('#urls').value='';feedbackLimit=50;paint();const message=`기사 ${urls.length}개 주소를 저장했습니다. 이미 등록한 주소는 중복 저장하지 않습니다. 다음 수집에서 원문을 확인해 취향에 반영합니다.`;$('#likes-message').textContent=message;say(message);}catch(err){$('#likes-message').textContent=err.message;}finally{b.disabled=false;b.textContent='기사 저장';}};
 document.addEventListener('click',async e=>{const toggle=e.target.closest('[data-toggle]');if(toggle){const article=toggle.closest('[data-url]'),open=toggle.getAttribute('aria-expanded')!=='true';toggle.setAttribute('aria-expanded',String(open));article.dataset.expanded=String(open);article.querySelector('.news-body').hidden=!open;if(open)expandedArticles.add(article.dataset.url);else expandedArticles.delete(article.dataset.url);return;}const vote=e.target.closest('[data-vote]'),copy=e.target.closest('[data-copy]'),remove=e.target.closest('[data-remove]'),f=e.target.closest('[data-filter]');if(f){filter=f.dataset.filter;document.querySelectorAll('[data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===f)));paint();return;}try{if(vote){const a=state.articles.find(a=>a.url===vote.closest('[data-url]').dataset.url);const prior=state.feedback.find(f=>f.url===a.url);const voteButtons=document.querySelectorAll('[data-vote]');voteButtons.forEach(b=>b.disabled=true);state=await api('/api/feedback',{url:a.url,vote:prior?.vote===Number(vote.dataset.vote)?0:Number(vote.dataset.vote),title:a.title,summary:a.summary});paint();say('평가를 저장하고 점수·순위에 반영했습니다. 다음 수집의 기사 선정에도 반영됩니다.');}if(remove){state=await api('/api/feedback',{url:remove.dataset.remove,vote:0});paint();}if(copy){const a=state.articles.find(a=>a.url===copy.closest('[data-url]').dataset.url);const title=copy.closest('[data-url]').querySelector('.news-title-text')?.textContent||a.titleKo||a.title;const text=title+'\n'+a.url;if(await copyText(text)){copy.textContent='복사 완료';setTimeout(()=>{if(copy.isConnected)copy.textContent='원문복사';},1800);say('기사 제목과 원문 주소를 복사했습니다.');}else{$('#copy-text').value=text;$('#copy-dialog').showModal();$('#copy-text').focus();$('#copy-text').select();say('자동 복사가 제한되어 복사할 내용을 열었습니다.');}}}catch(err){say(err.message);if(vote)document.querySelectorAll('[data-vote]').forEach(b=>b.disabled=false);}});
@@ -121,10 +180,16 @@ $('#user-reload').onclick=()=>loadUsers().catch(e=>$('#user-message').textConten
 $('#close-password').onclick=()=>{$('#password-dialog').close();$('#password-form').reset();};
 $('#password-dialog').addEventListener('close',()=>$('#password-form').reset());
 $('#password-form').onsubmit=async e=>{e.preventDefault();const b=e.submitter;if($('#new-password').value!==$('#confirm-password').value){$('#password-message').textContent='새 암호와 확인 입력이 일치하지 않습니다.';return;}b.disabled=true;try{const self=passwordTarget===currentUserEmail;await api('/api/users',{action:'set-password',email:passwordTarget,password:$('#new-password').value});$('#password-dialog').close();$('#password-form').reset();if(self){showLogin();$('#login-password').value='';$('#login-message').textContent='암호를 변경했습니다. 새 암호로 다시 로그인하세요.';}else{await loadUsers();$('#user-message').textContent='암호를 설정했습니다. 대상 계정의 기존 로그인 세션을 종료했습니다.';}}catch(err){$('#password-message').textContent=err.message;}finally{b.disabled=false;}};
-function showLogin(){readOnly=true;currentUserEmail='';currentRole='viewer';users=[];passwordTarget='';$('#user-list').replaceChildren();$('#feedback-list').replaceChildren();$('#user-form').reset();state={articles:[],feedback:[],revision:0};$('#top').replaceChildren();$('#more').replaceChildren();document.querySelectorAll('dialog[open]').forEach(d=>d.close());$('#news-app').hidden=true;$('#login-screen').hidden=false;applyRole();}
+function showLogin(){collectionMonitor?.abort();collectionMonitor=null;setBusy(false);readOnly=true;currentUserEmail='';currentRole='viewer';users=[];passwordTarget='';$('#user-list').replaceChildren();$('#feedback-list').replaceChildren();$('#user-form').reset();state={articles:[],feedback:[],revision:0};$('#top').replaceChildren();$('#more').replaceChildren();document.querySelectorAll('dialog[open]').forEach(d=>d.close());$('#news-app').hidden=true;$('#login-screen').hidden=false;applyRole();}
 async function mailStatus(){try{const info=await api('/api/gmail-status');$('#mail-status').textContent=info.connected?`Gmail 연결됨 · 수신 설정 ${info.recipientCount}명${info.lastSentAt?' · 마지막 발송 '+time(info.lastSentAt):''}`:info.configured?'Gmail 설정은 저장됐지만 발송 권한 연결이 필요합니다. 소유자가 Gmail 연결 설정을 완료해 주세요.':'Sites 실행 환경에서 읽지 못하는 설정: '+info.missing.join(', ');}catch(e){$('#mail-status').textContent='Gmail 상태 확인 실패: '+e.message;}}
 $('#email-news').onclick=async()=>{const b=$('#email-news');b.disabled=true;b.textContent='메일 발송 중…';try{const result=await api('/api/email-news',{});say(`수신 설정된 ${result.recipientCount}명에게 뉴스 메일 ${result.count}건을 발송했습니다. Gmail 접수 완료 · ${time(result.sentAt)}`);await mailStatus();}catch(e){say('메일 발송 실패: '+e.message);}finally{b.disabled=false;b.textContent='뉴스 메일 보내기';}};
-async function start(){try{const me=await api('/api/me');currentUserEmail=me.email;currentRole=me.role;readOnly=!['owner','admin'].includes(me.role);$('#welcome-title').textContent=`${me.name||me.loginId||'사용자'}님. 환영합니다. 오늘의 SDS 맞춤형 AI News 입니다.`;$('#login-screen').hidden=true;$('#news-app').hidden=false;applyRole();await load();await mailStatus();if(!readOnly)await connection();applyRole();}catch(e){showLogin();if(!e.message.includes('로그인'))$('#login-message').textContent=e.message;}}
+async function start(){
+  try{const me=await api('/api/me');currentUserEmail=me.email;currentRole=me.role;readOnly=!['owner','admin'].includes(me.role);$('#welcome-title').textContent=`${me.name||me.loginId||'사용자'}님. 환영합니다. 오늘의 SDS 맞춤형 AI News 입니다.`;$('#login-screen').hidden=true;$('#news-app').hidden=false;applyRole();}
+  catch(error){showLogin();if(error.status!==401)$('#login-message').textContent='사이트 연결을 확인한 뒤 화면을 새로고침하세요.';return;}
+  try{await load();}catch(error){if(error.status!==401)say('저장된 뉴스 목록을 불러오지 못했습니다. 화면을 새로고침하면 다시 확인합니다.');}
+  void mailStatus();
+  if(!readOnly){void connection();void trackCollection();}
+}
 $('#login-form').onsubmit=async e=>{e.preventDefault();const b=e.submitter;b.disabled=true;$('#login-message').textContent='로그인 확인 중…';try{await api('/api/login',{loginId:$('#login-id').value,password:$('#login-password').value,embedded});$('#login-password').value='';try{await api('/api/me');}catch(err){if(embedded)throw new Error('이 브라우저에서는 화면 안의 로그인을 유지하지 못했습니다. 새 탭에서 로그인해주세요.');throw err;}$('#login-message').textContent='';await start();}catch(err){$('#login-message').textContent=err.message;}finally{b.disabled=false;}};
 $('#logout').onclick=async()=>{try{await api('/api/logout',{embedded});showLogin();$('#login-password').value='';$('#login-message').textContent='로그아웃했습니다.';}catch(e){say(e.message);}};
 $('#close-copy').onclick=()=>$('#copy-dialog').close();

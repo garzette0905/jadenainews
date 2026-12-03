@@ -27,6 +27,14 @@ test('HTML-encoded timezone and original publisher feed dates remain valid evide
 test('blocked originals are recorded for search; a verified original is preserved',async()=>{
  const result=await fetchEvidence([candidate,{...candidate,url:'https://example.com/blocked'}],{now,fetcher:async url=>url.includes('blocked')?new Response('',{status:403}):new Response('<title>AI article</title><meta property="article:published_time" content="2026-10-12T09:00:00Z">')});assert.equal(result.evidence.size,1);assert.equal(result.warnings.length,1);assert.ok(result.warnings[0].includes('HTTP 403'));
 });
+test('an oversized streamed original is cancelled while other articles are verified',async()=>{
+ let cancelled=false;
+ const result=await fetchEvidence([candidate,{...candidate,url:'https://example.com/oversized'}],{now,fetcher:async url=>{
+  if(!url.endsWith('/oversized'))return new Response('<title>AI</title><meta property="article:published_time" content="2026-10-12T09:00:00Z">');
+  return new Response(new ReadableStream({start:controller=>controller.enqueue(new Uint8Array(3000001)),cancel(){cancelled=true;}}));
+ }});
+ assert.equal(result.evidence.size,1);assert.equal(cancelled,true);assert.match(result.warnings[0],/원문이 너무 큽니다/);
+});
 test('publisher feed date overrides a reference timestamp when the same original is rediscovered',()=>{
  const target={...candidate,reference:true,query:'AI',publishedAt:'2026-10-12T12:00:00Z',dateEvidence:'reference-list'};
  const combined=referenceCandidate(target,{...candidate,publishedAt:'2026-10-12T09:00:00Z',dateEvidence:'publisher-feed'});

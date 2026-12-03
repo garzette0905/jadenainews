@@ -2,6 +2,22 @@ import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {decode} from './discovery.mjs';
 import {WINDOWS,SOURCES,basicArticle,canonical} from '../shared/news.mjs';
 const plain=s=>decode(String(s||'').replace(/<(script|style|nav|header|footer)\b[\s\S]*?<\/\1>/gi,' ').replace(/<[^>]*>/g,' ')).replace(/\s+/g,' ').trim();
+const MAX_PAGE_BYTES=3000000;
+async function readArticleHtml(response){
+ const reader=response.body?.getReader();
+ if(!reader)throw new Error('원문 본문이 없습니다.');
+ const chunks=[];let size=0;
+ try{
+  if(Number(response.headers.get('content-length'))>MAX_PAGE_BYTES)throw new Error('원문이 너무 큽니다.');
+  for(;;){
+   const {done,value}=await reader.read();if(done)break;
+   size+=value.length;
+   if(size>MAX_PAGE_BYTES)throw new Error('원문이 너무 큽니다.');
+   chunks.push(value);
+  }
+ }finally{void reader.cancel().catch(()=>{});}
+ return new Blob(chunks).text();
+}
 const meta=(html,key)=>{
  for(const tag of html.match(/<meta\b[^>]*>/gi)||[]){const name=(tag.match(/(?:property|name|itemprop)=["']([^"']+)["']/i)||[])[1];if(name===key)return decode((tag.match(/content=["']([^"']*)["']/i)||[])[1]);}return '';
 };
@@ -24,11 +40,12 @@ export function pageEvidence(html,candidate,now=Date.now()){
 }
 export async function fetchEvidence(candidates,{now=Date.now(),fetcher=fetch,progress=()=>{},cache={},redirect='follow'}={}){
  const evidence=new Map(),warnings=[];let next=0,finished=0;
- await Promise.all(Array.from({length:6},async()=>{while(next<candidates.length){const candidate=candidates[next++];try{
+ await Promise.all(Array.from({length:Math.min(10,candidates.length)},async()=>{while(next<candidates.length){const candidate=candidates[next++];try{
   const signature=JSON.stringify([candidate.title,candidate.summary,candidate.publishedAt,candidate.kind,!!candidate.reference]),entry=cache[candidate.url];
   if(entry&&entry.signature===signature&&now>=entry.at&&now-entry.at<6*3600000){evidence.set(candidate.url,entry.row);continue;}
-  const r=await fetcher(candidate.url,{redirect,signal:AbortSignal.timeout(15000),headers:{Accept:'text/html,application/xhtml+xml','User-Agent':'Jaden-AI-News/3.0'}});if(!r.ok)throw new Error(`HTTP ${r.status}`);
-  const html=await r.text();if(html.length>3000000)throw new Error('원문이 너무 큽니다.');const row=pageEvidence(html,candidate,now);evidence.set(candidate.url,row);cache[candidate.url]={at:now,signature,row};
+  const r=await fetcher(candidate.url,{redirect,signal:AbortSignal.timeout(10000),headers:{Accept:'text/html,application/xhtml+xml','User-Agent':'Jaden-AI-News/3.0'}});
+  if(!r.ok){void r.body?.cancel().catch(()=>{});throw new Error(`HTTP ${r.status}`);}
+  const html=await readArticleHtml(r);const row=pageEvidence(html,candidate,now);evidence.set(candidate.url,row);cache[candidate.url]={at:now,signature,row};
  }catch(e){warnings.push(`${candidate.publisher}: ${candidate.title||candidate.query} — 직접 원문 확인 실패 (${e.message}), 웹 검색으로 보완합니다.`);}finally{finished++;progress(`원문 직접 확인 ${finished}/${candidates.length} · 발행일 확인 ${evidence.size}개`);}}}));return {evidence,warnings};
 }
 
@@ -62,10 +79,7 @@ export async function readPreferenceArticles(feedback,{now=Date.now(),fetcher=fe
      if(r.status>=300&&r.status<400){if(redirects===3||!r.headers.get('location'))throw new Error('리다이렉트 확인 실패');url=canonical(new URL(r.headers.get('location'),url).href);continue;}break;
    }
    if(!r.ok)throw new Error(`HTTP ${r.status}`);
-   // Bound the body before decoding, including servers without Content-Length.
-   const reader=r.body.getReader(),chunks=[];let length=0;
-   try{for(;;){const {done,value}=await reader.read();if(done)break;length+=value.length;if(length>3000000)throw new Error('원문이 너무 큽니다.');chunks.push(value);}}finally{await reader.cancel();}
-   const html=await new Blob(chunks).text();
+   const html=await readArticleHtml(r);
    const title=plain(meta(html,'og:title')||(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)||[])[1]).slice(0,250);
    const cleaned=html.replace(/<(script|style|nav|header|footer)\b[\s\S]*?<\/\1>/gi,' '),article=(cleaned.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i)||[])[1];
    const summary=plain(meta(html,'og:description')||meta(html,'description')||article||'').slice(0,1500);

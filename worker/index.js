@@ -1,5 +1,5 @@
 import {canonical,savedRanking,recommendationSections,collectionSnapshot,validateResearch} from '../shared/news.mjs';
-import {handleAgent,agentStatus,enqueueCollection,collectionStatus} from './broker.mjs';
+import {handleAgent,agentStatus,enqueueCollection,collectionStatus,activeCollection} from './broker.mjs';
 import {member,manageUsers} from './users.mjs';
 import {sessionMember,login,logout} from './auth.mjs';
 import {connectGmail,gmailCallback,sendViewerEmail,gmailStatus} from './gmail.mjs';
@@ -44,6 +44,7 @@ export default {async fetch(request,env){const url=new URL(request.url),path=url
     if(request.method==='GET'&&path==='/api/gmail-status')return json(await gmailStatus(env));
     if(request.method==='GET'&&path==='/api/users')return json(await manageUsers(env,actor));
     if(request.method==='GET'&&path==='/api/runtime')return json(await agentStatus(env));
+    if(request.method==='GET'&&path==='/api/jobs/active')return json({job:await activeCollection(env,key)});
     if(request.method==='GET'&&path.startsWith('/api/jobs/'))return json(await collectionStatus(env,key,path.slice(10)));
     if(request.method==='GET'&&['/api/state','/api/news'].includes(path)){const {state}=await read(env.BUCKET,key);const ranked=savedRanking(state);return json({...state,ranked,...(path==='/api/news'?{recommendations:recommendationSections(ranked)}:{}),scoredAt:state.scoredAt||state.collectedAt});}
     if(request.method!=='POST')return json({error:'허용되지 않은 요청입니다.'},405);
