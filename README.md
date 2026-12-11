@@ -10,9 +10,24 @@ PC에는 Windows, Node.js 24 이상과 공식 ChatGPT/Codex 앱의 실행 도구
 
 API 키나 별도 API 과금 계정은 사용하지 않습니다. 공식 Codex App Server의 `account/read`로 ChatGPT 로그인 여부를 확인하고, 같은 실행 도구가 소유한 계정 세션으로 뉴스를 조사합니다. 프로그램이 인증 파일을 직접 읽거나 토큰을 추출·복사하지 않습니다. API 키 로그인은 거부합니다. 모델 목록은 App Server의 `model/list`에서 가져옵니다. 계정에서 GPT 6.2 SOL을 사용할 수 있으면 기본으로 선택합니다. 모델을 직접 선택하면 브라우저가 그 선택을 기억합니다. GPT 6.2 SOL이 없으면 연결된 앱이 제공하는 기본 모델을 사용합니다. 뉴스 조사에는 읽기 전용의 일회성 세션을 쓰며 셸·앱 커넥터·MCP·다른 에이전트·훅 기능을 제한합니다.
 
-계정 인증과 갱신은 공식 앱 실행 도구가 관리합니다. OAuth 토큰을 Sites나 브라우저에 보내지 않습니다. `.runtime/`은 Git과 배포에서 제외합니다. 사이트 전용 서비스 연결 설정은 `.runtime/site-agent.dpapi`에 Windows CurrentUser DPAPI로 암호화합니다. PC는 Sites로만 외부 연결을 보내고 수집 요청·진행률·결과를 교환합니다. 모바일 화면은 같은 Sites 서버에만 요청하며 PC의 포트를 인터넷에 공개하지 않습니다. 사이트는 별도의 `NEWS_AGENT_SECRET`으로 PC 서비스 요청을 검증합니다. 이 값은 Sites의 비밀 환경 변수에만 보관하고 소스·브라우저에 넣지 않습니다.
+계정 인증과 갱신은 공식 앱 실행 도구가 관리합니다. OAuth 토큰을 Sites나 브라우저에 보내지 않습니다. `.runtime/`은 Git과 배포에서 제외합니다. 사이트 전용 서비스 연결 설정은 Windows에서는 `.runtime/site-agent.dpapi`에 Windows CurrentUser DPAPI로 암호화하고, Windows가 아닌 호스트에서는 `.runtime/site-agent.json`에 소유자 전용(0600)으로 저장하거나 `JADEN_SITE_TOKEN`/`JADEN_AGENT_SECRET` 환경 변수로 읽습니다. PC는 Sites로만 외부 연결을 보내고 수집 요청·진행률·결과를 교환합니다. 모바일 화면은 같은 Sites 서버에만 요청하며 PC의 포트를 인터넷에 공개하지 않습니다. 사이트는 별도의 `NEWS_AGENT_SECRET`으로 PC 서비스 요청을 검증합니다. 이 값은 Sites의 비밀 환경 변수에만 보관하고 소스·브라우저에 넣지 않습니다.
 
 PC 프로그램이 켜져 있어야 새 수집을 할 수 있습니다. 수집 후 기사·평가는 Sites R2에 사용자별로 저장되고 PC가 꺼져도 저장본은 볼 수 있습니다. 사이트에 접속하기 위한 로그인은 PC 앱의 모델 실행 로그인과 별개입니다. 폰에서 새 수집을 눌러도 모델 실행과 요금제 사용은 연결된 PC 계정에서 이루어집니다. 폰 자체에서 Codex App Server가 실행되는 것은 아닙니다. 전체 처리를 PC 없이 실행하려면 별도 실행 호스트와 인증 연결이 필요합니다.
+
+## Linux/VM 실행 호스트
+
+Windows PC 대신 Linux VM을 실행 호스트로 쓸 수 있다. VM에는 Node.js 24 이상과 `codex` 실행 도구가 필요하고, `codex login`으로 ChatGPT 계정에 로그인해 둔다. 실행은 `sh start-news.sh` 또는 `node bridge/server.mjs`로 하며, 이미 켜져 있으면 그대로 둔다.
+
+연결 설정은 PC의 값을 그대로 재사용한다. `agentSecret`은 사이트의 `NEWS_AGENT_SECRET`과 같은 값이어야 하며, 새로 만들면 기존 PC의 연결이 끊기므로 PC에 저장된 기존 값을 쓴다. PC에서 기존 값을 확인하려면 PowerShell에서 DPAPI 파일을 복호화해 출력한다.
+
+```powershell
+Add-Type -AssemblyName System.Security
+$jadenBytes = [Convert]::FromBase64String((Get-Content .\.runtime\site-agent.dpapi -Raw).Trim())
+$jadenPlain = [System.Security.Cryptography.ProtectedData]::Unprotect($jadenBytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Text.Encoding]::UTF8.GetString($jadenPlain)))
+```
+
+VM에서는 확인한 JSON(`site`, `siteToken`, `agentSecret`)을 `node scripts/provision-agent.mjs`의 표준 입력으로 넣어 `.runtime/site-agent.json`에 소유자 전용(0600)으로 저장하거나, `JADEN_SITE_TOKEN`/`JADEN_AGENT_SECRET` 환경 변수를 설정한다. JSON 파일 방식은 DPAPI 암호화가 아니라 파일 권한으로만 보호되므로, 신뢰할 수 있는 호스트에서만 쓴다. 설정이 저장되면 실행 프로그램을 다시 시작하고 사이트에서 **연결 확인**을 누른다. `http://127.0.0.1:1455/health`의 `configured`가 `true`이면 설정이 읽힌 것이다.
 
 ## 사용자 권한
 

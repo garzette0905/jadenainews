@@ -1,5 +1,4 @@
-import {loadAgentConfig} from './agent-config.mjs';
-const SITE='https://jadenainews.garzette.chatgpt.site';
+import {loadAgentConfig,SITE} from './agent-config.mjs';
 export async function startCloudAgent(app,{available=()=>true,loadConfig=loadAgentConfig,fetcher=fetch,now=Date.now,interval=setInterval,clear=clearInterval}={}){const config=await loadConfig();if(!config)return {stop(){},configured:false};if(config.site!==SITE)throw new Error('PC 연결 대상 사이트가 일치하지 않습니다.');
   let running=false,stopped=false,lastHeartbeat=0,lastAccount=0,lastClaim=0,lastProgress=0,account=null,pendingResult=null,currentJob=null,lastMessage='조사 준비 중',lastError='';
   async function send(path,data){
