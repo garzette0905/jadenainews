@@ -24,7 +24,7 @@ Windows PC 대신 Linux VM을 실행 호스트로 쓸 수 있다. VM에는 Node.
 Add-Type -AssemblyName System.Security
 $jadenBytes = [Convert]::FromBase64String((Get-Content .\.runtime\site-agent.dpapi -Raw).Trim())
 $jadenPlain = [System.Security.Cryptography.ProtectedData]::Unprotect($jadenBytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Text.Encoding]::UTF8.GetString($jadenPlain)))
+[Text.Encoding]::UTF8.GetString($jadenPlain)
 ```
 
 VM에서는 확인한 JSON(`site`, `siteToken`, `agentSecret`)을 `node scripts/provision-agent.mjs`의 표준 입력으로 넣어 `.runtime/site-agent.json`에 소유자 전용(0600)으로 저장하거나, `JADEN_SITE_TOKEN`/`JADEN_AGENT_SECRET` 환경 변수를 설정한다. JSON 파일 방식은 DPAPI 암호화가 아니라 파일 권한으로만 보호되므로, 신뢰할 수 있는 호스트에서만 쓴다. 설정이 저장되면 실행 프로그램을 다시 시작하고 사이트에서 **연결 확인**을 누른다. `http://127.0.0.1:1455/health`의 `configured`가 `true`이면 설정이 읽힌 것이다.
